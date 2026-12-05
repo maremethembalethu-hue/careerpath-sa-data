@@ -194,3 +194,114 @@ class CsvWriter:
         self.seen.add(key)
         self.writer.writerow({field: row.get(field, "") for field in self.fields})
         self.file.flush()       # save to disk straight away
+
+# when we are not allowed
+class Blocked(Exception):
+    pass
+
+# THE POLITE FETCHER
+class Fetcher:
+    def __init__(self, delay, use_cache, ignore_unreadable_robots):
+        self.session = requests.Session()           # reuses the connection
+        self.session.headers["User-Agent"] = USER_AGENT
+        self.delay = delay
+        self.use_cache = use_cache
+        self.ignore_unreadable_robots = ignore_unreadable_robots
+        self.last_request_time = {}                
+        self.robots_cache = {}                      
+
+    #  robots.txt 
+    def _load_robots(self, url):
+        # Download and read https://site/robots.txt 
+        site = urlparse(url)
+        if site.netloc in self.robots_cache:
+            return self.robots_cache[site.netloc]
+
+        rules = None
+        state = "allow-all"
+        try:
+            response = self.session.get(f"{site.scheme}://{site.netloc}/robots.txt", timeout=20)
+            if response.status_code == 200:
+                rules = RobotFileParser()
+                rules.parse(response.text.splitlines())
+                state = "parsed"
+            elif 400 <= response.status_code < 500:
+                state = "allow-all"        # site has no robots.txt: nothing forbidden
+            else:
+                state = "unreachable"      # server error: we cannot tell
+        except requests.RequestException:
+            state = "unreachable"
+
+        self.robots_cache[site.netloc] = (rules, state)
+        return self.robots_cache[site.netloc]
+
+    def is_allowed(self, url):
+        rules, state = self._load_robots(url)
+        if state == "unreachable":
+            return self.ignore_unreadable_robots     # default: play safe, skip
+        if rules is None:
+            return True
+        return rules.can_fetch(USER_AGENT, url)
+
+    #  politeness 
+    def _wait_your_turn(self, url):
+        site = urlparse(url).netloc
+        seconds_since_last = time.time() - self.last_request_time.get(site, 0)
+        if seconds_since_last < self.delay:
+            time.sleep(self.delay - seconds_since_last)
+        self.last_request_time[site] = time.time()
+
+    def _check_and_wait(self, url):
+        if not self.is_allowed(url):
+            raise Blocked("robots.txt disallows this URL or could not be read")
+        self._wait_your_turn(url)
+
+    #  the actual download 
+    def get(self, url, binary=False, render=False):
+        # Return the page text .
+        CACHE_FOLDER.mkdir(exist_ok=True)
+        file_name = hashlib.sha1(url.encode()).hexdigest() + (".bin" if binary else ".html")
+        cache_file = CACHE_FOLDER / file_name
+
+        if self.use_cache and cache_file.exists():       # already downloaded before
+            return cache_file.read_bytes() if binary else cache_file.read_text("utf-8")
+
+        self._check_and_wait(url)
+        print(f"      downloading {url[:90]}")
+
+        if render:
+            data = self._download_with_browser(url)
+        else:
+            response = self.session.get(url, timeout=30)
+            if response.status_code in (403, 429):
+                raise Blocked(f"HTTP {response.status_code} (bot protection or rate limit) - not bypassing")
+            response.raise_for_status()                  # error for 404, 500, ...
+            data = response.content if binary else response.text
+
+        if binary:
+            cache_file.write_bytes(data)
+        else:
+            cache_file.write_text(data, "utf-8")
+        return data
+
+    def post(self, url, form_data):
+        # Submit a search form (used for SAQA).
+        self._check_and_wait(url)
+        response = self.session.post(url, data=form_data, timeout=30)
+        response.raise_for_status()
+        return response.text
+
+    def _download_with_browser(self, url):
+        # For sites that build their content with JavaScript.
+        # A normal download would return an almost empty page
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            raise Blocked("playwright not installed: pip install playwright && playwright install chromium")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page(user_agent=USER_AGENT)
+            page.goto(url, wait_until="networkidle", timeout=45000)
+            html = page.content()
+            browser.close()
+        return html
