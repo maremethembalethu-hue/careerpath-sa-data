@@ -129,3 +129,7 @@ SOURCES = [
     make_source("saqa_home", "SAQA", "labour", "https://www.saqa.org.za/"),
     make_source("che_labour", "Council on Higher Education", "labour", "https://www.che.ac.za/"),
 ]
+
+for uni_id, uni_name, uni_url in UNIVERSITIES:
+    SOURCES.append(make_source(f"inst_{uni_id}", uni_name, "institutions", uni_url,
+                               institution_type="public university"))
