@@ -305,3 +305,116 @@ class Fetcher:
             html = page.content()
             browser.close()
         return html
+
+
+# Helpers
+MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
+
+# Matches
+DATE_RE = re.compile(rf"\b(\d{{1,2}}\s+(?:{MONTHS})(?:\s+\d{{4}})?)\b", re.I)
+
+# A date is only interesting if its sentence contains one of these words
+KEEP_RE = re.compile(r"open|clos|deadline|apply|application|residen|housing|due|registr|"
+                     r"bursar|nsfas|fund|intake|submit", re.I)
+
+# Links that point to a downloadable file
+FILE_RE = re.compile(r"\.(pdf|xlsx?|csv|docx?)(\?|$)|LinkClick\.aspx\?fileticket|/download/", re.I)
+
+# Which PDFs are worth reading, and which links are worth following
+PDF_WANTED_RE = re.compile(r"prospectus|closing|requirement|handbook|dates|admission|entry|apply|"
+                           r"application|bursar|guide|learner|change", re.I)
+FOLLOW_RE = re.compile(r"admission|apply|application|closing|key-dates|entry-requirement|"
+                       r"prospectus|bursar|funding|financial-aid|timeline", re.I)
+
+# Admission requirements APS and subject lines
+APS_RE = re.compile(r"\bAPS\b|admission point score", re.I)
+APS_VALUE_RE = re.compile(r"\bAPS\b[^\d]{0,25}(\d{1,2})(?!\d)", re.I)   
+SUBJECT_RE = re.compile(r"mathematics|mathematical literacy|physical science|life science|english|"
+                        r"home language|accounting|information technology|\bNSC\b|"
+                        r"national senior certificate", re.I)
+MAX_REQUIREMENT_ROWS_PER_PAGE = 40
+
+
+def clean_spaces(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def classify_date(sentence):
+   # So we label each date by the words around it.
+    t = sentence.lower()
+    if re.search(r"residen|housing|accommodation", t):
+        return "residence"
+    if re.search(r"nsfas|bursar|funding|financial aid|scholarship", t):
+        return "funding"
+    if re.search(r"registration|orientation", t):
+        return "registration"
+    if re.search(r"clos|deadline|due|final date|no later", t):
+        return "closing"
+    if "open" in t:
+        return "opening"
+    return "other"
+
+
+def guess_intake_year(text):
+    # Looks for '2027 intake' / 'intake 2027'.  Returns '' if unsure.
+    match = (re.search(r"(20\d\d)\s*(?:academic\s*)?(?:intake|entry|cycle|admission)", text, re.I)
+             or re.search(r"(?:intake|entry|cycle|admission)\D{0,15}(20\d\d)", text, re.I))
+    return match.group(1) if match else ""
+
+
+def get_page_lines(soup):
+    #Visible text of a page as a list of clean, non-repeated lines
+    for junk in soup(["script", "style", "noscript", "svg"]):
+        junk.decompose()                                  # remove code, keep words
+    lines = []
+    for raw_line in soup.get_text("\n").splitlines():
+        line = clean_spaces(raw_line)
+        if line and (not lines or lines[-1] != line):
+            lines.append(line)
+    return lines
+
+
+def find_date_sentences(lines):
+
+    pairs = []
+    current_date = None
+    lines_left = 0
+
+    for line in lines:
+        dates_in_line = DATE_RE.findall(line)
+        if dates_in_line:
+            current_date = dates_in_line[0]
+            lines_left = 4
+            text_without_dates = DATE_RE.sub("", line).strip(" -:*")
+            if len(text_without_dates) > 15:             # the line explains itself
+                for d in dates_in_line:
+                    pairs.append((d, line))
+        elif current_date and lines_left > 0 and 15 < len(line) < 300:
+            pairs.append((current_date, line))
+            lines_left -= 1
+
+    return [(d, sentence) for d, sentence in pairs if KEEP_RE.search(sentence)]
+
+
+def is_file_link(href):
+    return bool(FILE_RE.search(href))
+
+
+def get_links(soup, page_url):
+    # All links on a page 
+    links = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.startswith(("mailto:", "javascript:", "tel:", "#")):
+            continue
+        full = urlparse(urljoin(page_url, href))              # make relative links absolute
+        full_url = urlunparse((full.scheme, full.netloc, full.path, full.params, full.query, ""))
+        links.append((full_url, clean_spaces(a.get_text(" "))))
+    return links
+
+
+def read_pdf_text(pdf_bytes, max_pages=15):
+   # Extract text from the first pages of a PDF
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    return "\n".join((page.extract_text() or "") for page in reader.pages[:max_pages])
