@@ -133,3 +133,64 @@ SOURCES = [
 for uni_id, uni_name, uni_url in UNIVERSITIES:
     SOURCES.append(make_source(f"inst_{uni_id}", uni_name, "institutions", uni_url,
                                institution_type="public university"))
+    
+    
+# OUTPUT: THE CSV FILES
+
+COLUMNS = {
+    "raw_pages": ["source_id", "module", "url", "title", "headings", "date_mentions",
+                  "file_links", "text_excerpt", "date_accessed", "verification_status"],
+    "application_periods": ["institution", "source_id", "intake_year", "date_type", "date_text",
+                            "context", "source_url", "date_accessed", "verification_status"],
+    "admission_requirements": ["institution", "source_id", "intake_year", "aps_value",
+                               "requirement_text", "source_url", "date_accessed", "verification_status"],
+    "bursaries": ["bursary_name", "organisation", "summary", "closing_date_text",
+                  "official_application_url", "source_url", "date_accessed", "verification_status"],
+    "institutions": ["institution_name", "institution_type", "province", "city", "official_website",
+                     "registration_info", "source_url", "date_accessed", "verification_status"],
+    "subjects": ["document_name", "phase", "document_url", "source_url", "date_accessed",
+                 "verification_status"],
+    "qualifications": ["qualification_id", "qualification_title", "nqf_level", "row_text", "query",
+                       "source_url", "date_accessed", "verification_status"],
+    "scrape_log": ["source_id", "url", "status", "detail", "date"],
+}
+
+
+class CsvWriter:
+    # Appends rows to one CSV file and never writes the same row twice.
+
+    def __init__(self, name):
+        OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+        self.path = OUTPUT_FOLDER / f"{name}.csv"
+        self.fields = COLUMNS[name]
+        self.seen = set()
+
+        file_is_new = not self.path.exists()
+        if not file_is_new:
+            self._remember_existing_rows()
+
+        self.file = open(self.path, "a", newline="", encoding="utf-8")
+        self.writer = csv.DictWriter(self.file, fieldnames=self.fields, extrasaction="ignore")
+        if file_is_new:
+            self.writer.writeheader()
+
+    def _make_key(self, row):
+        """A row's 'fingerprint' = all its values except date_accessed."""
+        parts = []
+        for field in self.fields:
+            if field != "date_accessed":
+                parts.append(str(row.get(field, "")))
+        return tuple(parts)
+
+    def _remember_existing_rows(self):
+        with open(self.path, newline="", encoding="utf-8") as old_file:
+            for old_row in csv.DictReader(old_file):
+                self.seen.add(self._make_key(old_row))
+
+    def write(self, row):
+        key = self._make_key(row)
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        self.writer.writerow({field: row.get(field, "") for field in self.fields})
+        self.file.flush()       # save to disk straight away
