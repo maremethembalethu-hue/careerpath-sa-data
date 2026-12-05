@@ -419,7 +419,7 @@ def read_pdf_text(pdf_bytes, max_pages=15):
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return "\n".join((page.extract_text() or "") for page in reader.pages[:max_pages])
 
-
+# TURNING PAGES INTO ROWS
 
 def log(writers, src, url, status, detail):
    # Print a progress line AND record it in scrape_log.csv.
@@ -651,3 +651,251 @@ def scrape_saqa(src, fetcher, writers, queries):
             count += 1
         log(writers, src, action_url, "ok", f"query '{query}': {count} result rows (first page only)")
 
+# RUN EVERYTHING
+
+class RunSettings:
+    follow = 5                  # admission/apply/dates links to open per source
+    pdfs = 3                    # relevant PDFs (prospectus, closing dates) to read per source
+    delay = 6.0                 # seconds to wait between requests to ONE website
+    use_cache = True            # True = never download the same page twice
+    allow_unreadable_robots = False
+    career_page_limit = 150     # max pages crawled on EACH career website
+    career_depth = 3            # how many link-clicks deep to go from the start page
+    import_onet = True          # download the O*NET occupation list (about 1,000 careers)
+    saqa_queries = ("Computer Science,Information Technology,Software,Engineering,Civil Engineering,"
+                    "Electrical Engineering,Mechanical Engineering,Nursing,Medicine,Pharmacy,Education,"
+                    "Teaching,Accounting,Law,Commerce,Finance,Marketing,Management,Agriculture,Psychology,"
+                    "Social Work,Architecture,Mathematics,Physics,Chemistry,Biology,Design,Journalism,"
+                    "Hospitality,Tourism,Public Administration")
+
+
+# The order the modules are scraped in (same order as doc 2).
+MODULE_ORDER = ["careers", "subjects", "institutions", "qualifications",
+                "bursaries", "application", "labour"]
+
+# Career websites we crawl page by page ("every career possible").
+CAREER_CRAWL_IDS = {"ncap", "khetha"}
+
+# Links on career sites that are worth following.
+CAREER_LINK_RE = re.compile(r"career|occupation|job|profession|qualification|learnership|"
+                            r"apprentice|trade|field|study|industry|sector", re.I)
+
+# A new CSV for careers (it did not exist in COLUMNS before).
+COLUMNS["careers"] = ["career_name", "onet_code", "description", "source_id", "source_url",
+                      "licence_note", "date_accessed", "verification_status"]
+
+
+def pick_career_links(start_url, links, already_seen, queued, limit=200):
+    # Same idea as pick_links_to_follow, but for career pages
+    start_site = urlparse(start_url).netloc
+    picked = []
+    for link_url, label in links:
+        if urlparse(link_url).netloc != start_site:          # stay on the same website
+            continue
+        if link_url in already_seen or link_url in queued or link_url in picked:
+            continue
+        if is_file_link(link_url):
+            continue
+        if CAREER_LINK_RE.search(f"{link_url} {label}"):
+            picked.append(link_url)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def save_career_page(src, url, html, writers):
+    # One row per career page: its name (the <h1> heading) and a short description.
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    if heading:
+        name = clean_spaces(heading.get_text(" "))
+    elif soup.title:
+        name = clean_spaces(soup.title.get_text())
+    else:
+        name = ""
+    lines = get_page_lines(soup)
+    long_lines = [line for line in lines if len(line) > 60]
+    writers["careers"].write(dict(
+        career_name=name, onet_code="", description=" ".join(long_lines)[:600],
+        source_id=src["id"], source_url=url, licence_note="",
+        date_accessed=TODAY, verification_status="PENDING"))
+
+
+def import_onet(src, fetcher, writers):
+    import zipfile
+
+    page_url = src["url"]
+    soup = BeautifulSoup(fetcher.get(page_url), "html.parser")
+
+    zip_url = ""
+    for link_url, label in get_links(soup, page_url):
+        lowered = link_url.lower()
+        if lowered.endswith(".zip") and "text" in lowered:
+            zip_url = link_url
+            break
+    if not zip_url:
+        log(writers, src, page_url, "error", "no O*NET text-database .zip link found on the page")
+        return
+
+    zip_bytes = fetcher.get(zip_url, binary=True)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        file_name = None
+        for name in archive.namelist():
+            if name.lower().endswith("occupation data.txt"):
+                file_name = name
+                break
+        if file_name is None:
+            log(writers, src, zip_url, "error", "'Occupation Data.txt' not found inside the zip")
+            return
+        text = archive.read(file_name).decode("utf-8", errors="replace")
+
+    count = 0
+    for row in csv.DictReader(io.StringIO(text), delimiter="\t"):      # tab-separated file
+        writers["careers"].write(dict(
+            career_name=row.get("Title", ""), onet_code=row.get("O*NET-SOC Code", ""),
+            description=row.get("Description", ""), source_id="onet", source_url=zip_url,
+            licence_note="Contains information from O*NET, developed under the sponsorship of "
+                         "the US Department of Labor/ETA. Check the current licence terms.",
+            date_accessed=TODAY, verification_status="PENDING"))
+        count += 1
+    log(writers, src, zip_url, "ok", f"imported {count} O*NET occupations")
+
+
+def run_source(src, fetcher, writers, args):
+    #  special sources 
+    if src["id"] == "onet":
+        if not args.import_onet:
+            log(writers, src, src["url"], "skipped", "import_onet is switched off in RunSettings")
+            return
+        try:
+            import_onet(src, fetcher, writers)
+        except Blocked as problem:
+            log(writers, src, src["url"], "blocked", str(problem))
+        except Exception as problem:
+            log(writers, src, src["url"], "error", f"{type(problem).__name__}: {problem}")
+        return
+
+    if src["mode"] == "download":
+        log(writers, src, src["url"], "manual",
+            "Do not scrape: download the files by hand from this page and check the licence")
+        return
+
+    if src["kind"] == "saqa":
+        queries = [q.strip() for q in args.saqa_queries.split(",") if q.strip()]
+        try:
+            scrape_saqa(src, fetcher, writers, queries)
+        except Blocked as problem:
+            log(writers, src, src["url"], "blocked", str(problem))
+        except Exception as problem:
+            log(writers, src, src["url"], "error", f"{type(problem).__name__}: {problem}")
+        return
+
+    #  normal and career sources --
+    is_career_crawl = src["id"] in CAREER_CRAWL_IDS
+    if is_career_crawl:
+        page_limit = args.career_page_limit
+        max_depth = args.career_depth
+    else:
+        page_limit = 1 + args.follow
+        max_depth = 1
+
+    state = {"institution_saved": False, "pdfs_read": 0, "pdfs_seen": set()}
+    seen = set()
+    queued = {src["url"]}
+    queue = [(src["url"], 0)]           # (url, depth).  depth 0 = the start page
+    pages_done = 0
+
+    while queue and pages_done < page_limit:
+        url, depth = queue.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+
+        try:
+            html = fetcher.get(url, render=(src["mode"] == "playwright"))
+        except Blocked as problem:
+            log(writers, src, url, "blocked", str(problem))
+            continue
+        except Exception as problem:
+            log(writers, src, url, "error", f"{type(problem).__name__}: {problem}")
+            continue
+
+        pages_done += 1
+        links = process_page(src, url, html, writers, fetcher, args, state)
+        if is_career_crawl:
+            save_career_page(src, url, html, writers)
+        log(writers, src, url, "ok", f"page {pages_done} captured")
+
+        if depth < max_depth:
+            if is_career_crawl:
+                next_urls = pick_career_links(url, links, seen, queued)
+            elif args.follow and depth == 0:
+                next_urls = pick_links_to_follow(url, links, seen, args.follow)
+            else:
+                next_urls = []
+            for next_url in next_urls:
+                queued.add(next_url)
+                queue.append((next_url, depth + 1))
+
+def print_summary():
+    # how many rows are in each CSV, and how the sources went."""
+    print("\n" + "=" * 60)
+    print("FINISHED - rows in each file")
+    print("=" * 60)
+    for name in COLUMNS:
+        path = OUTPUT_FOLDER / f"{name}.csv"
+        if path.exists():
+            with open(path, newline="", encoding="utf-8") as f:
+                rows = sum(1 for _ in csv.reader(f)) - 1          # minus the header line
+            print(f"  {name + '.csv':<30} {max(rows, 0):>7} rows")
+
+    log_path = OUTPUT_FOLDER / "scrape_log.csv"
+    if log_path.exists():
+        counts = {}
+        with open(log_path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row.get("date") == TODAY:
+                    counts[row["status"]] = counts.get(row["status"], 0) + 1
+        print("\nToday's results:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        print("See scrape_log.csv for every 'blocked' or 'error' line.")
+    print("\nEverything is UNVERIFIED (PENDING).")
+    print("source before moving.")
+
+
+def main():
+    # Make the script work from its own folder, wherever the RUN button starts it.
+    import os
+    try:
+        os.chdir(Path(__file__).resolve().parent)
+    except NameError:
+        pass                                         # e.g. pasted into a notebook
+
+    if hasattr(sys.stdout, "reconfigure"):           # stops Windows console crashes
+        sys.stdout.reconfigure(errors="replace")
+
+    settings = RunSettings()
+
+    # careers first, labour last.
+    sources = sorted(SOURCES, key=lambda s: MODULE_ORDER.index(s["module"]))
+
+    writers = {name: CsvWriter(name) for name in COLUMNS}
+    fetcher = Fetcher(settings.delay, settings.use_cache, settings.allow_unreadable_robots)
+
+    print(f"Starting: {len(sources)} sources. Pages already downloaded are reused, so you can")
+    print("stop (Ctrl+C) and run again later without starting from zero.\n")
+
+    try:
+        for number, src in enumerate(sources, start=1):
+            print(f"\n {number}/{len(sources)}  {src['module']}  >  {src['name']}")
+            try:
+                run_source(src, fetcher, writers, settings)
+            except Exception as problem:             # one bad source must never stop the run
+                log(writers, src, src["url"], "error", f"{type(problem).__name__}: {problem}")
+    except KeyboardInterrupt:
+        print("\nStopped early - everything collected so far has been saved.")
+
+    print_summary()
+
+
+if __name__ == "__main__":
+    main()
