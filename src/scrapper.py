@@ -418,3 +418,236 @@ def read_pdf_text(pdf_bytes, max_pages=15):
     from pypdf import PdfReader
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return "\n".join((page.extract_text() or "") for page in reader.pages[:max_pages])
+
+
+
+def log(writers, src, url, status, detail):
+   # Print a progress line AND record it in scrape_log.csv.
+    print(f"[{status:>12}] {src['id']:<16} {detail[:100]}")
+    writers["scrape_log"].write(dict(source_id=src["id"], url=url, status=status,
+                                     detail=detail, date=TODAY))
+
+
+def save_raw_page(src, url, title, headings, date_pairs, file_links, lines, writers):
+    # One summary row per page: title, headings, dates seen, files linked.
+    unique_dates = list(dict.fromkeys(d for d, _ in date_pairs))     # keep order, drop repeats
+    file_text = " | ".join(f"{label or 'file'} -> {u}" for u, label in file_links[:15])
+    writers["raw_pages"].write(dict(
+        source_id=src["id"], module=src["module"], url=url, title=title,
+        headings=" | ".join(h for h in headings if h),
+        date_mentions=" | ".join(unique_dates)[:500],
+        file_links=file_text, text_excerpt=" ".join(lines)[:600],
+        date_accessed=TODAY, verification_status="PENDING"))
+
+
+def save_application_dates(src, url, date_pairs, writers):
+   # opening / closing / residence / funding dates, kept apart.
+    for date_text, sentence in date_pairs:
+        writers["application_periods"].write(dict(
+            institution=src["name"], source_id=src["id"],
+            intake_year=guess_intake_year(sentence + " " + date_text),
+            date_type=classify_date(sentence), date_text=date_text,
+            context=sentence[:300], source_url=url,
+            date_accessed=TODAY, verification_status="PENDING"))
+
+
+def save_admission_requirement_lines(src, url, lines, writers):
+    # We store the ORIGINAL SENTENCE and only a guessed APS number.  We do not
+    # interpret it - you check it against the prospectus.
+    saved = 0
+    for line in lines:
+        if saved >= MAX_REQUIREMENT_ROWS_PER_PAGE:
+            break
+        if not (15 < len(line) < 300):
+            continue
+        mentions_aps = APS_RE.search(line)
+        subject_with_number = SUBJECT_RE.search(line) and re.search(r"\d", line)
+        if not (mentions_aps or subject_with_number):
+            continue
+
+        aps_match = APS_VALUE_RE.search(line)
+        writers["admission_requirements"].write(dict(
+            institution=src["name"], source_id=src["id"], intake_year=guess_intake_year(line),
+            aps_value=aps_match.group(1) if aps_match else "",
+            requirement_text=line, source_url=url,
+            date_accessed=TODAY, verification_status="PENDING"))
+        saved += 1
+
+
+def save_bursary(src, url, title, lines, date_pairs, links, writers):
+    # one candidate bursary row per bursary page.
+    closing_dates = []
+    for date_text, sentence in date_pairs:
+        if classify_date(sentence) == "closing":
+            closing_dates.append(date_text)
+
+    apply_url = ""
+    for link_url, link_text in links:
+        if re.search(r"apply|application|portal", link_url + " " + link_text, re.I):
+            apply_url = link_url
+            break
+
+    writers["bursaries"].write(dict(
+        bursary_name=title, organisation=src["name"], summary=" ".join(lines)[:400],
+        closing_date_text=" | ".join(dict.fromkeys(closing_dates)),
+        official_application_url=apply_url, source_url=url,
+        date_accessed=TODAY, verification_status="PENDING"))
+
+
+def save_institution(src, writers):
+    # Province/city/registration are left empty on purpose - fill them in by hand from the DHET master list.
+    writers["institutions"].write(dict(
+        institution_name=src["name"], institution_type=src["institution_type"],
+        province="", city="", official_website=src["url"], registration_info="",
+        source_url=src["url"], date_accessed=TODAY, verification_status="PENDING"))
+
+
+def save_caps_documents(url, file_links, writers):
+    """Doc 2 module 2: the list of official CAPS curriculum documents."""
+    for file_url, label in file_links:
+        phase = ""
+        for candidate in ("Foundation", "Intermediate", "Senior", "FET"):
+            if candidate.lower() in label.lower():
+                phase = candidate
+                break
+        writers["subjects"].write(dict(
+            document_name=label, phase=phase, document_url=file_url, source_url=url,
+            date_accessed=TODAY, verification_status="PENDING"))
+
+
+def read_linked_pdfs(src, file_links, fetcher, writers, args, state):
+    # Optionally open relevant PDFs and mine them too.
+    for file_url, label in file_links:
+        if state["pdfs_read"] >= args.pdfs:
+            break
+        if file_url in state["pdfs_seen"] or not PDF_WANTED_RE.search(f"{label} {file_url}"):
+            continue
+        state["pdfs_seen"].add(file_url)
+
+        try:
+            text = read_pdf_text(fetcher.get(file_url, binary=True))
+        except Blocked as problem:
+            log(writers, src, file_url, "blocked", str(problem))
+            continue
+        except Exception as problem:             # not a PDF, corrupt
+            log(writers, src, file_url, "skipped-file", f"{type(problem).__name__}: {problem}")
+            continue
+
+        state["pdfs_read"] += 1
+        pdf_lines = [clean_spaces(x) for x in text.splitlines() if x.strip()]
+        writers["raw_pages"].write(dict(
+            source_id=src["id"], module=src["module"], url=file_url, title=label,
+            text_excerpt=" ".join(pdf_lines)[:600], date_accessed=TODAY,
+            verification_status="PENDING"))
+        pdf_pairs = find_date_sentences(pdf_lines)
+        save_application_dates(src, file_url, pdf_pairs, writers)
+        save_admission_requirement_lines(src, file_url, pdf_lines, writers)
+
+
+def process_page(src, url, html, writers, fetcher, args, state):
+    # Everything we do with ONE downloaded page.  Returns its links.
+    soup = BeautifulSoup(html, "html.parser")               
+
+    # FIND 
+    title = clean_spaces(soup.title.get_text()) if soup.title else ""
+    headings = [clean_spaces(h.get_text(" ")) for h in soup.find_all(["h1", "h2", "h3"])][:15]
+    links = get_links(soup, url)
+    file_links = [(u, label) for u, label in links if is_file_link(u)]
+    lines = get_page_lines(soup)
+    date_pairs = find_date_sentences(lines)
+
+    # SAVE
+    save_raw_page(src, url, title, headings, date_pairs, file_links, lines, writers)
+
+    if src["module"] in ("institutions", "application", "bursaries"):
+        save_application_dates(src, url, date_pairs, writers)
+    if src["module"] in ("institutions", "application"):
+        save_admission_requirement_lines(src, url, lines, writers)
+    if src["module"] == "bursaries":
+        save_bursary(src, url, title, lines, date_pairs, links, writers)
+    if src["institution_type"] and not state["institution_saved"]:
+        state["institution_saved"] = True
+        save_institution(src, writers)
+    if src["kind"] == "caps":
+        save_caps_documents(url, file_links, writers)
+    if args.pdfs:
+        read_linked_pdfs(src, file_links, fetcher, writers, args, state)
+
+    return links
+
+
+def pick_links_to_follow(start_url, links, already_seen, limit):
+    #Choose up to `limit` same-website links that look like admissions/dates pages.
+    start_site = urlparse(start_url).netloc
+    picked = []
+    for link_url, label in links:
+        if urlparse(link_url).netloc != start_site:      # stay on the same website
+            continue
+        if link_url in already_seen or link_url in picked or is_file_link(link_url):
+            continue
+        if FOLLOW_RE.search(f"{link_url} {label}"):
+            picked.append(link_url)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+#  a search FORM instead of a normal page 
+def scrape_saqa(src, fetcher, writers, queries):
+    # Some data hides behind a search form.  We read the form, fill in the
+    # qualification-title box ourselves, and POST it - just like a browser does.
+    base_url = src["url"]
+    soup = BeautifulSoup(fetcher.get(base_url), "html.parser")
+    form = soup.find("form")
+    if not form:
+        log(writers, src, base_url, "error", "no search form found on page")
+        return
+
+    action_url = urljoin(base_url, form.get("action") or base_url)
+    form_values = {}
+    title_field = None
+    for box in form.find_all(["input", "select", "textarea"]):
+        field_name = box.get("name")
+        if not field_name:
+            continue
+        box_type = (box.get("type") or "text").lower()
+        if box.name == "input" and box_type in ("text", "search"):
+            form_values[field_name] = ""
+            if title_field is None or re.search(r"title", field_name, re.I):
+                title_field = field_name
+        elif box.name == "input" and box_type in ("hidden", "submit"):
+            form_values[field_name] = box.get("value", "")
+        elif box.name == "select":
+            blank_option = next((o for o in box.find_all("option") if not o.get("value")), None)
+            if blank_option is not None:
+                form_values[field_name] = ""
+
+    if not title_field:
+        log(writers, src, base_url, "error", "could not find the qualification title field")
+        return
+
+    for query in queries:
+        data = dict(form_values)
+        data[title_field] = query
+        try:
+            results = BeautifulSoup(fetcher.post(action_url, data), "html.parser")
+        except Exception as problem:
+            log(writers, src, action_url, "error", f"query '{query}': {type(problem).__name__}: {problem}")
+            continue
+
+        count = 0
+        for link in results.find_all("a", href=re.compile(r"id=(\d+)")):
+            if "qual" not in link["href"].lower():
+                continue
+            qualification_id = re.search(r"id=(\d+)", link["href"]).group(1)
+            table_row = link.find_parent("tr")
+            row_text = clean_spaces(table_row.get_text(" ")) if table_row else ""
+            nqf = re.search(r"NQF\s*Level\s*(\d+)", row_text, re.I)
+            writers["qualifications"].write(dict(
+                qualification_id=qualification_id, qualification_title=clean_spaces(link.get_text(" ")),
+                nqf_level=nqf.group(1) if nqf else "", row_text=row_text[:300], query=query,
+                source_url=urljoin(base_url, link["href"]),
+                date_accessed=TODAY, verification_status="PENDING"))
+            count += 1
+        log(writers, src, action_url, "ok", f"query '{query}': {count} result rows (first page only)")
+
