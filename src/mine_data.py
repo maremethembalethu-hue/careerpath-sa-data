@@ -118,6 +118,7 @@ def build_career_recommender():
     df = load_clean("careers")
     if df.empty:
         return None, say("   (no careers data yet)")
+    
     df = df[df["record_kind"] == "occupation"].copy()           # ignore general guidance pages
     if df.empty:
         return None, say("   (only general guidance pages found, no real careers yet - "

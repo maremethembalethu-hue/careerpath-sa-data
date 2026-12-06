@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pandas as pd
 
-current_dir = Path(__file__).resolve().parent
-RAW_FOLDER =  current_dir / "research/raw"
+current_dir = Path(__file__).resolve().parent.parent
+RAW_FOLDER =  current_dir / "data/raw"
 AUGMENT_FOLDER = current_dir / "data/dataAugmentation"
-CLEAN_FOLDER = current_dir / "dats/clean"
+CLEAN_FOLDER = current_dir / "data/clean"
 OUTPUT_FOLDER = current_dir / "data/analysis_output"
 MODEL_FOLDER = current_dir / "data/models"
 TODAY = date.today()

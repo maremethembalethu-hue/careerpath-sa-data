@@ -5,6 +5,6 @@ from common import go_to_script_folder
 
 go_to_script_folder()
 for number, step in enumerate((clean_data, analyse_data, mine_data), start=1):
-    print(f"\n{'#' * 70}\n# STEP {number}/3: {step.__name__}\n{'#' * 70}")
+    print(f" STEP {number}/3: {step.__name__}\n")
     step.main()
 print("\nAll done. Look in research/clean/, analysis_output/ and models/")
