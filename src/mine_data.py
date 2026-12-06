@@ -119,7 +119,13 @@ def build_career_recommender():
     if df.empty:
         return None, say("   (no careers data yet)")
     df = df[df["record_kind"] == "occupation"].copy()           # ignore general guidance pages
-    df["text"] = df[CAREER_TEXT_COLUMNS].apply(lambda row: " ".join(row.astype(str)), axis=1)
+    if df.empty:
+        return None, say("   (only general guidance pages found, no real careers yet - "
+                         "add the O*NET list or a careers CSV in dataAugmentation first)")
+    for column in CAREER_TEXT_COLUMNS:                          # make sure every column exists
+        if column not in df.columns:
+            df[column] = ""
+    df["text"] = df[CAREER_TEXT_COLUMNS].astype(str).agg(" ".join, axis=1)
     df = df[df["description"].str.len() >= 30].reset_index(drop=True)
     if len(df) < 10:
         return None, say(f"   (only {len(df)} careers with descriptions - need at least 10)")
