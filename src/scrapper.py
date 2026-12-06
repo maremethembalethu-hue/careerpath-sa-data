@@ -6,18 +6,21 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
+
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
+
 
 import requests
 from bs4 import BeautifulSoup
 
 
 # We tell every website who we are.  CHANGE THE EMAIL before real use (I Will change it later).
-USER_AGENT = "CareerPathSA-research/0.2 (student project; contact: CHANGE_ME@example.com)"
+USER_AGENT = "CareerPathSA/0.2 (student project; contact: thembasfiso36@gmail.com)"
 
-OUTPUT_FOLDER = Path("data/raw")   # CSV results go here
-CACHE_FOLDER = Path(".cache")          # downloaded pages are saved here
+current_dir = Path(__file__).resolve().parent
+OUTPUT_FOLDER =  current_dir / "data/raw"   # CSV results go here
+CACHE_FOLDER = current_dir / ".cache"          # downloaded pages are saved here
 TODAY = date.today().isoformat()       # e.g. "2026-12-05"
 
 
